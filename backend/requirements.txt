@@ -4,3 +4,5 @@ yfinance
 python-dotenv
 requests
 rapidfuzz
+google-genai
+qdrant-client

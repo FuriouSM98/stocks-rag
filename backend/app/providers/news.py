@@ -1,8 +1,9 @@
 """Fetch, filter and de-duplicate news from multiple sources."""
+import os
 import re
 import time
 import xml.etree.ElementTree as ET
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 
 import requests
@@ -18,8 +19,8 @@ def short_name(name: str) -> str:
     return re.sub(pattern, "", name, flags=re.I).strip(" ,.&-")
 
 
-def article(title, url, publisher, date: datetime, source) -> dict:
-    return {"title": title, "url": url, "publisher": publisher,
+def article(title, url, publisher, date: datetime, source, summary="") -> dict:
+    return {"title": title, "url": url, "publisher": publisher, "summary": summary,
             "published": date.astimezone(timezone.utc).isoformat(), "source": source}
 
 
@@ -27,7 +28,8 @@ def google_news(name: str, indian: bool) -> list[dict]:
     country = "IN" if indian else "US"
     response = requests.get(
         "https://news.google.com/rss/search", headers=HEADERS, timeout=15,
-        params={"q": f'"{name}" (stock OR shares OR earnings OR revenue OR acquisition) when:30d', "hl": f"en-{country}",
+        params={"q": f'"{name}" (stock OR shares OR earnings OR revenue OR acquisition) when:30d',
+                "hl": f"en-{country}",
                 "gl": country, "ceid": f"{country}:en"})
     response.raise_for_status()
     found = []
@@ -53,6 +55,22 @@ def gdelt(name: str, indian: bool) -> list[dict]:
     return found
 
 
+def marketaux(name: str, indian: bool) -> list[dict]:
+    token = os.getenv("MARKETAUX_API_KEY")
+    if not token:
+        return []
+    since = datetime.now(timezone.utc) - timedelta(days=30)
+    response = requests.get(
+        "https://api.marketaux.com/v1/news/all", headers=HEADERS, timeout=15,
+        params={"api_token": token, "search": f'"{name}"', "language": "en",
+                "published_after": since.strftime("%Y-%m-%d")})
+    response.raise_for_status()
+    return [article(a["title"], a["url"], a["source"],
+                    datetime.fromisoformat(a["published_at"]), "Marketaux",
+                    a.get("description") or "")
+            for a in response.json()["data"]]
+
+
 def is_relevant(title: str, name: str, symbol: str) -> bool:
     short = " ".join(name.split()[:2])
     if re.search(rf"\b{re.escape(short)}\b", title, re.I):
@@ -64,12 +82,12 @@ def is_relevant(title: str, name: str, symbol: str) -> bool:
 
 def dedupe(articles: list[dict]) -> list[dict]:
     kept, titles = [], []
-    for a in sorted(articles, key=lambda a: a["published"], reverse=True):
+    for a in sorted(articles, key=lambda a: (bool(a["summary"]), a["published"]), reverse=True):
         title = a["title"].lower()
         if not any(fuzz.token_sort_ratio(title, t) >= 85 for t in titles):
             kept.append(a)
             titles.append(title)
-    return kept
+    return sorted(kept, key=lambda a: a["published"], reverse=True)
 
 
 def get_news(ticker: str, name: str, symbol: str) -> dict:
@@ -80,17 +98,21 @@ def get_news(ticker: str, name: str, symbol: str) -> dict:
     query = short_name(name)
     indian = ticker.endswith((".NS", ".BO"))
     collected, failed = [], []
-    for label, fetch in (("Google News", google_news), ("GDELT", gdelt)):
+    for label, fetch in (("Google News", google_news),("Marketaux", marketaux)):
         try:
             collected += fetch(query, indian)
         except Exception as error:
-            print(f"{label} failed: {error}")
+            # never print API tokens
+            print(f"{label} failed:", re.sub(r"api_token=[^&\s]+", "api_token=***", str(error)))
             failed.append(label)
 
     relevant = [a for a in collected if is_relevant(a["title"], query, symbol)]
-    articles = dedupe(relevant)[:30]
+    unique = dedupe(relevant)
+    rich = [a for a in unique if a["summary"]]  # always keep these
+    plain = [a for a in unique if not a["summary"]]
+    articles = sorted(rich + plain[:30 - len(rich)], key=lambda a: a["published"], reverse=True)
     result = {"articles": articles, "limited": len(articles) < 3, "failed_sources": failed}
-    if not failed:  # retry next time if a source was down
+    if articles:
         if len(_cache) >= 200:
             _cache.pop(next(iter(_cache)))
         _cache[ticker] = (time.time(), result)
